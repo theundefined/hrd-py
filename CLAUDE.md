@@ -89,10 +89,13 @@ to be added):
 - **`hrd_py/client.py` (`HRDClient`)** — high-level API. Wraps an `HRDApi` instance and converts
   raw responses into the dataclasses in `hrd_py/models.py` (`Balance`, `Domain`, `HistoryEntry`,
   `Owner`, `DomainDetails`). Handles `domain_list`/`action_list` pagination (loops using
-  `lastName`/`lastId` until an empty batch comes back or the cursor stops moving — the API has no documented page-size
+  `lastName`/`lastId` until a batch brings nothing new, dropping duplicates - a repeated name would be a second paid renewal — the API has no documented page-size
   limit) and tolerates per-domain `domain_info` API errors by falling back to a `status="unknown"`
   `Domain` rather than failing the whole listing (`domains`/`auto-renew` warn about those and exit 1);
-  a communication error is propagated. `get_history(limit)` lists actions
+  A read broken by a communication error is repeated once after a new login (`_read()`), then the domain
+  becomes "unknown"; after 3 such domains in a row the rest is marked unknown without asking. A list that
+  breaks off raises `HRDIncompleteListError` with the domains found so far. Never put a state-changing
+  request in `_read()`: `domain_renew` must not be repeated. `get_history(limit)` lists actions
   oldest-id-first via `action_list`, but only calls `action_info` (one request per id) for the
   most recent `limit` ids, to avoid one round trip per historical action ever performed on the
   account. `get_domain_details(name)` resolves the registrant/owner by feeding `domain_info`'s

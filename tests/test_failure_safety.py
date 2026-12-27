@@ -15,6 +15,7 @@ from hrd_py.exceptions import (
     HRDAPIError,
     HRDCommunicationError,
     HRDError,
+    HRDIncompleteListError,
     HRDUncertainResultError,
 )
 from hrd_py.models import Domain
@@ -158,15 +159,6 @@ def test_pagination_stops_when_the_cursor_does_not_move(mocker):
     assert client.list_owner_ids() == [1, 2]
 
 
-def test_list_domains_does_not_hide_a_broken_connection(mocker):
-    client = HRDClient("login", "pass", "deadbeef")
-    api = mocker.patch.object(client, "api")
-    api.domain_list.side_effect = [["a.pl", "b.pl"], []]
-    api.domain_info.side_effect = [HRDAPIError("no access"), HRDCommunicationError("timed out")]
-    with pytest.raises(HRDCommunicationError):
-        client.list_domains()
-
-
 def test_get_history_does_not_hide_a_broken_connection(mocker):
     client = HRDClient("login", "pass", "deadbeef")
     api = mocker.patch.object(client, "api")
@@ -210,10 +202,6 @@ def test_uncertain_result_stops_the_profile_search(runner, cli_clients, args, me
     getattr(cli_clients["beta"], method).assert_not_called()
 
 
-def _expiring(name):
-    return Domain(name=name, status="registered", expiry_date=datetime.now() + timedelta(days=3))  # noqa: DTZ005
-
-
 @pytest.mark.parametrize("args", [["auto-renew", "--no-ask"], ["domains"]])
 def test_unchecked_domains_are_reported(runner, cli_clients, args):
     cli_clients["alpha"].list_domains.return_value = [Domain(name="hidden.pl", status="unknown")]
@@ -222,20 +210,204 @@ def test_unchecked_domains_are_reported(runner, cli_clients, args):
     result = runner.invoke(cli, args)
 
     assert result.exit_code == 1
-    assert "could not check 1 domain(s): hidden.pl" in result.output
+    assert "could not check the expiry of 1 domain(s): hidden.pl" in result.output
 
 
-def test_auto_renew_logs_in_again_after_a_broken_connection(runner, cli_clients):
-    alpha = cli_clients["alpha"]
-    alpha.list_domains.return_value = [_expiring("a.pl"), _expiring("b.pl"), _expiring("c.pl")]
-    alpha.renew_domain.side_effect = [HRDUncertainResultError("timed out"), HRDCommunicationError("refused"), 5]
-    cli_clients["beta"].list_domains.return_value = []
+class FakeApi:
+    """Stands in for HRDApi: a server with sessions, whose failures are scripted per request."""
 
-    result = runner.invoke(cli, ["auto-renew", "--no-ask"])
+    def __init__(self, pages, infos=None, failures=None):
+        self.pages = pages  # {cursor: page}
+        self.infos = infos or {}
+        self.failures = failures or {}  # {request: [exception or None, ...]}
+        self.logged_in = False
+        self.calls = []
 
+    def _call(self, *request):
+        self.calls.append(request)
+        errors = self.failures.get(request) or [None]
+        error = errors.pop(0) if len(errors) > 1 else errors[0]
+        if isinstance(error, HRDCommunicationError):
+            self.logged_in = False
+        if error:
+            raise error
+        if request != ("login",) and not self.logged_in:
+            raise HRDAPIError("not logged in")
+
+    def count(self, *request):
+        return self.calls.count(request)
+
+    def login(self):
+        self._call("login")
+        self.logged_in = True
+        return "token"
+
+    def domain_list(self, last_name=None):
+        self._call("list", last_name)
+        return self.pages.get(last_name, [])
+
+    def domain_info(self, name):
+        self._call("info", name)
+        return self.infos.get(name, {"status": "registered", "exDate": SOON, "user": "5"})
+
+    def domain_renew(self, name, current_expiry_date, period=1):
+        self._call("renew", name)
+        return 100
+
+    def user_info(self, user_id):
+        return {"name": "Example"}
+
+
+SOON = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")  # noqa: DTZ005
+TIMEOUT = HRDCommunicationError("timed out")
+
+
+@pytest.fixture
+def run_with(runner, mocker):
+    """Run the CLI with the real HRDClient on top of a FakeApi."""
+
+    def run(api, *args):
+        ConfigManager().add_profile("default", "login", "pass", "aabb")
+        mocker.patch("hrd_py.client.HRDApi", return_value=api)
+        return runner.invoke(cli, list(args))
+
+    return run
+
+
+def test_auto_renew_retries_a_read_after_logging_in_again(run_with):
+    api = FakeApi({None: ["a.pl", "b.pl"]}, failures={("info", "a.pl"): [TIMEOUT, None]})
+    result = run_with(api, "auto-renew", "--no-ask")
+    assert result.exit_code == 0
+    assert api.count("renew", "a.pl") == api.count("renew", "b.pl") == 1
+
+
+def test_auto_renew_goes_on_when_one_domain_hangs(run_with):
+    api = FakeApi({None: ["a.pl", "hangs.pl", "c.pl"]}, failures={("info", "hangs.pl"): [TIMEOUT]})
+    result = run_with(api, "auto-renew", "--no-ask")
+    assert result.exit_code == 1
+    assert "1 domain(s): hangs.pl (unknown)" in result.output
+    assert api.count("info", "hangs.pl") == 2
+    assert api.count("renew", "hangs.pl") == 0
+    assert api.count("renew", "a.pl") == api.count("renew", "c.pl") == 1
+
+
+def test_listing_gives_up_after_three_failures_in_a_row(run_with):
+    names = ["ok.pl", "f1.pl", "f2.pl", "f3.pl", "rest1.pl", "rest2.pl"]
+    api = FakeApi({None: names}, failures={("info", f"f{i}.pl"): [TIMEOUT] for i in (1, 2, 3)})
+    result = run_with(api, "auto-renew", "--no-ask")
+    assert result.exit_code == 1
+    assert "5 domain(s)" in result.output
+    assert api.count("info", "rest1.pl") == api.count("info", "rest2.pl") == 0
+    assert api.count("renew", "ok.pl") == 1
+
+
+def test_failures_that_are_not_in_a_row_do_not_stop_listing(run_with):
+    names = ["f1.pl", "f2.pl", "ok1.pl", "f3.pl", "f4.pl", "ok2.pl"]
+    api = FakeApi({None: names}, failures={("info", f"f{i}.pl"): [TIMEOUT] for i in (1, 2, 3, 4)})
+    run_with(api, "auto-renew", "--no-ask")
+    assert api.count("renew", "ok1.pl") == api.count("renew", "ok2.pl") == 1
+
+
+@pytest.mark.parametrize("command", [["auto-renew", "--no-ask"], ["domains"], ["owner-info", "5"]])
+def test_incomplete_domain_list_is_used_and_reported(run_with, command):
+    api = FakeApi({None: ["a.pl", "b.pl"], "b.pl": ["c.pl"]}, failures={("list", "b.pl"): [TIMEOUT]})
+    result = run_with(api, *command)
+    assert result.exit_code == 1
+    assert "Domain list is incomplete: timed out" in result.output
+    assert api.count("list", "b.pl") == 2
+    if command[0] == "auto-renew":
+        assert api.count("renew", "a.pl") == api.count("renew", "b.pl") == 1
+    else:
+        assert "a.pl" in result.output
+
+
+def test_owner_info_reports_domains_it_could_not_check(run_with):
+    api = FakeApi({None: ["a.pl", "hangs.pl"]}, failures={("info", "hangs.pl"): [TIMEOUT]})
+    result = run_with(api, "owner-info", "5")
+    assert result.exit_code == 1
+    assert "could not check the owner of 1 domain(s): hangs.pl" in result.output
+
+
+@pytest.mark.parametrize("error", [HRDUncertainResultError("timed out"), TIMEOUT])
+def test_renewal_is_never_repeated(run_with, error):
+    for command in (["renew", "a.pl"], ["auto-renew", "--no-ask"]):
+        api = FakeApi({None: ["a.pl"]}, failures={("renew", "a.pl"): [error, None]})
+        result = run_with(api, *command)
+        assert result.exit_code == 1
+        assert api.count("renew", "a.pl") == 1
+
+
+def test_failed_login_after_a_renewal_does_not_abandon_other_domains(run_with):
+    api = FakeApi(
+        {None: ["a.pl", "b.pl", "c.pl"]},
+        failures={
+            ("renew", "a.pl"): [HRDUncertainResultError("timed out")],
+            ("login",): [None, TIMEOUT, TIMEOUT, None],
+        },
+    )
+    result = run_with(api, "auto-renew", "--no-ask")
     assert result.exit_code == 1
     assert "Result unknown, check before trying again: timed out" in result.output
-    assert "Failed: refused" in result.output
-    assert "Success: 5" in result.output
-    assert [c.args[0] for c in alpha.renew_domain.call_args_list] == ["a.pl", "b.pl", "c.pl"]
-    assert alpha.login.call_count == 3
+    assert api.count("renew", "b.pl") == 0  # both login attempts failed
+    assert api.count("renew", "c.pl") == 1
+
+
+def test_refused_login_is_reported_as_a_connection_problem(run_with):
+    api = FakeApi(
+        {None: ["a.pl", "b.pl"]},
+        failures={("info", "a.pl"): [TIMEOUT], ("login",): [None, HRDAPIError("busy"), None]},
+    )
+    result = run_with(api, "auto-renew", "--no-ask")
+    assert "a.pl (unknown)" in result.output
+    assert api.count("renew", "b.pl") == 1
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        {None: ["a.pl", "a.pl", "b.pl"]},
+        {None: ["a.pl", "b.pl"], "b.pl": ["b.pl"]},
+        {None: ["a.pl", "b.pl"], "b.pl": ["b.pl", "c.pl"], "c.pl": ["c.pl"]},
+        {None: ["a.pl"], "a.pl": ["b.pl"], "b.pl": ["a.pl"]},
+    ],
+    ids=["within-page", "cursor", "cursor-first", "cycle"],
+)
+def test_repeated_names_are_renewed_once(run_with, pages):
+    api = FakeApi(pages)
+    # An endless loop would otherwise hang the test run.
+    api.failures = {("list", "b.pl"): [None] * 5 + [AssertionError("endless pagination")]}
+    result = run_with(api, "auto-renew", "--no-ask")
+    assert result.exit_code == 0
+    renewed = [call[1] for call in api.calls if call[0] == "renew"]
+    assert renewed == sorted({name for page in pages.values() for name in page})
+
+
+@pytest.mark.parametrize("info", [{"status": "registered"}, {"status": "registered", "exDate": "31.12.2026"}])
+@pytest.mark.parametrize("command", [["auto-renew", "--no-ask"], ["domains"], ["domains", "--all"]])
+def test_domain_without_a_readable_expiry_date_is_reported(run_with, info, command):
+    result = run_with(FakeApi({None: ["a.pl"]}, infos={"a.pl": info}), *command)
+    assert result.exit_code == 1
+    assert "could not check the expiry of 1 domain(s): a.pl (registered)" in result.output
+
+
+def test_renew_all_expiring_tells_failures_apart(mocker):
+    api = FakeApi(
+        {None: ["ok.pl", "failed.pl", "uncertain.pl", "hangs.pl", "nodate.pl"]},
+        infos={"nodate.pl": {"status": "registered"}},
+        failures={
+            ("renew", "failed.pl"): [HRDAPIError("no funds")],
+            ("renew", "uncertain.pl"): [HRDUncertainResultError("timed out")],
+            ("info", "hangs.pl"): [TIMEOUT],
+        },
+    )
+    mocker.patch("hrd_py.client.HRDApi", return_value=api)
+    client = HRDClient("login", "pass", "aabb")
+    client.login()
+    expected = {"ok.pl": 100, "failed.pl": -1, "uncertain.pl": -2, "hangs.pl": -3, "nodate.pl": -3}
+    assert client.renew_all_expiring() == expected
+
+    api.failures[("list", "nodate.pl")] = [TIMEOUT]
+    with pytest.raises(HRDIncompleteListError) as exc_info:
+        client.renew_all_expiring()
+    assert exc_info.value.renewals == expected
+    assert [d.name for d in exc_info.value.domains] == list(expected)

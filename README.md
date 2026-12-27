@@ -62,13 +62,22 @@ hrd notifications --ack --limit 10  # drain and acknowledge up to 10 notificatio
 hrd --debug balance               # print raw API requests/responses (password and session token are masked)
 ```
 
-Every command exits with status 1 if anything failed (including a domain that `domains`/`auto-renew`
-could not check), so failures are visible to cron and scripts.
+Every command exits with status 1 if anything failed, so failures are visible to cron and scripts.
+That includes domains whose expiry date is missing or could not be read, and an incomplete domain
+list: `auto-renew` renews the domains it is sure about and lists the others. If the connection breaks
+while listing domains or reading one before renewal, `hrd` logs in and tries once more; a renewal is
+never repeated.
 
 If the connection breaks after a renewal (or another change) was sent, HRD may have carried it out
 anyway. `hrd` then says that the result is unknown: check `hrd domain-info` and `hrd history` before
 running the command again, or the domain may be renewed twice. The library raises
 `HRDUncertainResultError` in that case.
+
+`HRDClient.renew_all_expiring()` returns `{domain: action ID}` with a negative value for a domain that
+was not renewed: `RENEWAL_FAILED` (-1), `RENEWAL_UNCERTAIN` (-2, check before trying again) or
+`RENEWAL_UNCHECKED` (-3, expiry date unknown); the constants are in `hrd_py.client`. If only part of the
+domain list could be fetched, `list_domains()` and `renew_all_expiring()` raise `HRDIncompleteListError`
+with that part in `domains` and the renewal results in `renewals`.
 
 ### Library
 ```python

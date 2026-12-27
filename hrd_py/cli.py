@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 
 from .client import HRDClient
 from .config import ConfigManager
-from .exceptions import HRDCommunicationError, HRDError, HRDUncertainResultError
+from .exceptions import HRDError, HRDIncompleteListError, HRDUncertainResultError
 
 # Suppress python-dotenv parsing warnings (e.g. when loading non-standard system/home .env files)
 logging.getLogger("dotenv").setLevel(logging.ERROR)
@@ -75,11 +75,21 @@ def _fail_uncertain(error):
 
 
 def _warn_unknown_domains(domain_list):
-    """Point out domains whose expiry couldn't be checked. Returns True if there were any."""
-    unknown = [d.name for d in domain_list if d.status == "unknown"]
+    """Point out domains whose expiry isn't known. Returns True if there were any."""
+    unknown = [d for d in domain_list if d.expiry_unknown]
     if unknown:
-        click.echo(f"Warning: could not check {len(unknown)} domain(s): {', '.join(unknown)}")
+        names = ", ".join(f"{d.name} ({d.status})" for d in unknown)
+        click.echo(f"Warning: could not check the expiry of {len(unknown)} domain(s): {names}")
     return bool(unknown)
+
+
+def _list_domains(client):
+    """Return (domains, complete), with a warning if only part of the list could be fetched."""
+    try:
+        return client.list_domains(), True
+    except HRDIncompleteListError as e:
+        click.echo(f"Warning: {e}")
+        return e.domains, False
 
 
 def _fail_search(errors, not_found_message):
@@ -197,7 +207,8 @@ def domains(obj, all, days):
         try:
             client = ctx_profile.get_client()
             client.login()
-            domain_list = client.list_domains()
+            domain_list, complete = _list_domains(client)
+            failed = failed or not complete
 
             shown = False
             for d in domain_list:
@@ -309,7 +320,7 @@ def owner_info(obj, owner_id):
             client = ctx_profile.get_client()
             client.login()
             owner = client.get_owner(owner_id)
-            owned_domains = [d for d in client.list_domains() if d.owner_id == owner_id]
+            domain_list, complete = _list_domains(client)
         except HRDError as e:
             errors.append((p_name, e))
             continue
@@ -330,10 +341,17 @@ def owner_info(obj, owner_id):
         if owner.mobile_phone:
             click.echo(f"Mobile:  {owner.mobile_phone}")
 
+        owned_domains = [d for d in domain_list if d.owner_id == owner_id]
         click.echo(f"\nDomains ({len(owned_domains)}):")
         for d in owned_domains:
             expiry_str = d.expiry_date.strftime("%Y-%m-%d") if d.expiry_date else "unknown"
             click.echo(f"  {d.name:30} | {expiry_str:10} | {d.status}")
+
+        unknown = [d.name for d in domain_list if d.status == "unknown"]
+        if unknown:
+            click.echo(f"Warning: could not check the owner of {len(unknown)} domain(s): {', '.join(unknown)}")
+        if unknown or not complete:
+            sys.exit(1)
         return
 
     _fail_search(errors, f"Owner id {owner_id} not found in any configured profile.")
@@ -757,7 +775,8 @@ def auto_renew(obj, days, dry_run, no_ask):
             client = ctx_profile.get_client()
             client.login()
             click.echo(f"Checking for domains expiring within {days} days...")
-            domains = client.list_domains()
+            domains, complete = _list_domains(client)
+            failed = failed or not complete
             failed = _warn_unknown_domains(domains) or failed
             expiring = [d for d in domains if d.is_expiring_soon(days)]
 
@@ -778,11 +797,9 @@ def auto_renew(obj, days, dry_run, no_ask):
                     try:
                         action_id = client.renew_domain(d.name)
                         click.echo(f"  Success: {action_id}")
-                    except HRDCommunicationError as e:
-                        uncertain = isinstance(e, HRDUncertainResultError)
-                        click.echo(f"  {'Result unknown, check before trying again' if uncertain else 'Failed'}: {e}")
+                    except HRDUncertainResultError as e:
+                        click.echo(f"  Result unknown, check before trying again: {e}")
                         failed = True
-                        client.login()  # the connection was dropped, so start a new session
                     except HRDError as e:
                         click.echo(f"  Failed: {e}")
                         failed = True
