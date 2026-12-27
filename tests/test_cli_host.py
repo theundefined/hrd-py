@@ -65,7 +65,7 @@ def test_host_list_error_in_one_profile_continues_to_next(runner, mocker):
 
     result = runner.invoke(cli, ["host", "list"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error processing profile alpha: boom" in result.output
     assert "Profile: beta" in result.output
     assert "ns.example.com" in result.output
@@ -103,14 +103,14 @@ def test_host_info_not_found_shows_last_error(runner, mocker):
 
     result = runner.invoke(cli, ["host", "info", "ns1.example.com"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error: no such host" in result.output
 
 
 def test_host_info_no_profiles_configured(runner):
     result = runner.invoke(cli, ["host", "info", "ns1.example.com"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "No profiles configured" in result.output
 
 
@@ -122,7 +122,7 @@ def test_host_create_requires_at_least_one_ip(runner, mocker):
 
     result = runner.invoke(cli, ["host", "create", "ns1.example.com"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error: provide at least one --ipv4 or --ipv6 address." in result.output
     mock_client_cls.assert_not_called()
 
@@ -180,7 +180,7 @@ def test_host_create_failure_in_all_profiles(runner, mocker):
 
     result = runner.invoke(cli, ["host", "create", "ns1.example.com", "--ipv4", "1.2.3.4"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error: quota exceeded" in result.output
 
 
@@ -192,7 +192,7 @@ def test_host_update_requires_at_least_one_ip(runner, mocker):
 
     result = runner.invoke(cli, ["host", "update", "ns1.example.com"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error: provide at least one --ipv4 or --ipv6 address." in result.output
     mock_client_cls.assert_not_called()
 
@@ -238,7 +238,7 @@ def test_host_update_not_found_shows_last_error(runner, mocker):
 
     result = runner.invoke(cli, ["host", "update", "ns1.example.com", "--ipv4", "9.9.9.9"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error: no such host" in result.output
 
 
@@ -286,5 +286,5 @@ def test_host_delete_not_found_shows_last_error(runner, mocker):
 
     result = runner.invoke(cli, ["host", "delete", "ns1.example.com"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error: no such host" in result.output

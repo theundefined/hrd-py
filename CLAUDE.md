@@ -63,7 +63,7 @@ to be added):
   - The session `token` returned by `login` is **not** resent in later requests — auth is carried
     entirely by the per-request signature. Don't "fix" this by adding the token back into requests.
   - `HRDApi(..., debug=True)` (wired to the CLI's `--debug` flag) prints every request/response XML
-    in `_execute()`. The password in the `login` request's `<pass>...</pass>` is masked with
+    in `_execute()`. The password (`<pass>`) and the session token (`<token>`) are masked with
     asterisks by `_redact_pass()` before printing — but only for the printed copy; the original
     `xml_str` (unmasked) is still what actually gets signed and sent, since the signature must
     cover the exact bytes transmitted. `domain_info`'s nested fields (`ns`, `host`, `dnssec`, `actions`) need
@@ -76,6 +76,8 @@ to be added):
     `_request_custom(module, method, build_fn)`, which hands the raw target `ET.Element` to a
     builder callback so it can append children directly. Both funnel into the shared `_execute()`
     tail (send/read/error-check), so the debug printing and error handling stay in one place.
+    `_execute()` turns a communication error after sending one of `_MUTATING_REQUESTS` into
+    `HRDUncertainResultError` - add any new state-changing method to that set.
     `domain_update`'s nameserver XML is a triple-nested `<ns>` (`nsOrGroupType` → the "explicit
     list" choice branch → one `<ns><name>` per server) mirroring the PHP client's `nsToXml()`
     exactly — the API also rejects fewer than 2 nameservers (`minOccurs="2"` in the XSD), so
@@ -87,9 +89,10 @@ to be added):
 - **`hrd_py/client.py` (`HRDClient`)** — high-level API. Wraps an `HRDApi` instance and converts
   raw responses into the dataclasses in `hrd_py/models.py` (`Balance`, `Domain`, `HistoryEntry`,
   `Owner`, `DomainDetails`). Handles `domain_list`/`action_list` pagination (loops using
-  `lastName`/`lastId` until a short/empty batch comes back — the API has no documented page-size
-  limit) and tolerates per-domain `domain_info` failures by falling back to a `status="unknown"`
-  `Domain` rather than failing the whole listing. `get_history(limit)` lists actions
+  `lastName`/`lastId` until an empty batch comes back or the cursor stops moving — the API has no documented page-size
+  limit) and tolerates per-domain `domain_info` API errors by falling back to a `status="unknown"`
+  `Domain` rather than failing the whole listing (`domains`/`auto-renew` warn about those and exit 1);
+  a communication error is propagated. `get_history(limit)` lists actions
   oldest-id-first via `action_list`, but only calls `action_info` (one request per id) for the
   most recent `limit` ids, to avoid one round trip per historical action ever performed on the
   account. `get_domain_details(name)` resolves the registrant/owner by feeding `domain_info`'s
@@ -100,7 +103,7 @@ to be added):
   owns" is just `[d for d in list_domains() if d.owner_id == owner_id]` — the API has no
   dedicated by-owner domain query. `list_owner_ids()` and `list_hosts()` paginate `user_list`/
   `domain_host_list` the same way `list_domains()`/`get_history()` do (loop on `lastId`/`lastName`
-  until a short/empty batch). `update_nameservers`, `create_host`/`update_host`/`delete_host`, and
+  until an empty batch). `update_nameservers`, `create_host`/`update_host`/`delete_host`, and
   `get_next_notification`/`ack_notification` are thin pass-throughs to the matching `HRDApi`
   methods — they don't need pagination or dataclass wrapping.
 - **`hrd_py/models.py`** — plain dataclasses. `Domain.is_expiring_soon(days=30)` is a **method**,
@@ -137,7 +140,11 @@ to be added):
   `owner-list` lists every subscriber id per profile via `list_owner_ids()`; `--details` adds one
   `user_info` round trip per id to resolve names too, so it's slower on accounts with many
   subscribers.
+  Any failure must end in exit status 1 (after the remaining profiles were processed); use
+  `_fail()`/`_fail_search()` or the local `failed` flag.
 - **`hrd_py/exceptions.py`** — `HRDError` base, with `HRDCommunicationError` (socket/framing),
+  `HRDUncertainResultError` (its subclass: a state-changing request was sent, outcome unknown - the
+  CLI stops the profile search and never suggests a plain retry),
   `HRDAuthError` (login), and `HRDAPIError` (API returned an error status/message).
 
 ## Reference material

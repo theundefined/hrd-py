@@ -179,7 +179,7 @@ def test_history_profile_error_is_caught_others_still_show(runner, mocker):
 
     result = runner.invoke(cli, ["history"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error processing profile alpha: boom" in result.output
     assert "ok.com" in result.output
 
@@ -213,7 +213,7 @@ def test_renew_default_period_is_one(runner, mocker):
     mock_client.renew_domain.assert_called_once_with("example.com", 1)
 
 
-def test_renew_fails_in_all_profiles_shows_last_error(runner, mocker):
+def test_renew_fails_in_all_profiles_shows_every_error(runner, mocker):
     cm = ConfigManager()
     cm.add_profile("alpha", "user1", "pass1", "aabb")
     cm.add_profile("beta", "user2", "pass2", "ccdd")
@@ -229,8 +229,9 @@ def test_renew_fails_in_all_profiles_shows_last_error(runner, mocker):
 
     result = runner.invoke(cli, ["renew", "example.com"])
 
-    assert result.exit_code == 0
-    assert "Error: not found in beta" in result.output
+    assert result.exit_code == 1
+    assert "profile alpha: not found in alpha" in result.output
+    assert "profile beta: not found in beta" in result.output
 
 
 def test_nameservers_fewer_than_two_errors_before_any_client_use(runner, mocker):
@@ -241,7 +242,7 @@ def test_nameservers_fewer_than_two_errors_before_any_client_use(runner, mocker)
 
     result = runner.invoke(cli, ["nameservers", "example.com", "ns1.example.com"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error: at least 2 nameservers are required." in result.output
     mock_client_cls.assert_not_called()
 

@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any
 
 from .api import HRDApi
-from .exceptions import HRDError
+from .exceptions import HRDCommunicationError, HRDError
 from .models import Balance, Domain, DomainDetails, HistoryEntry, Owner
 
 
@@ -24,20 +24,22 @@ class HRDClient:
         last_name = None
         while True:
             batch = self.api.domain_list(last_name=last_name)
-            if not batch:
+            # The page size is unspecified, so only an empty page (or a cursor that doesn't
+            # move) marks the end; a short page doesn't.
+            if not batch or batch[-1] == last_name:
                 break
             domain_names.extend(batch)
             last_name = batch[-1]
-            # HRD API doesn't seem to have a defined limit per page in PHP code,
-            # but usually it's limited. If we get the same last_name, we break to avoid infinite loop.
-            if len(batch) < 2:  # Very simple check for small batch
-                break
 
         domains = []
         for name in domain_names:
             try:
                 info = self.api.domain_info(name)
                 domains.append(self._parse_domain_info(name, info))
+            except HRDCommunicationError:
+                # A broken connection says nothing about the domain; hiding it here would make
+                # e.g. auto-renew silently skip domains that are about to expire.
+                raise
             except HRDError:
                 # If info fails for one domain, we might still want to continue
                 domains.append(Domain(name=name, status="unknown"))
@@ -91,12 +93,10 @@ class HRDClient:
         last_id = None
         while True:
             batch = self.api.action_list(last_id=last_id)
-            if not batch:
+            if not batch or batch[-1] == last_id:
                 break
             action_ids.extend(batch)
             last_id = batch[-1]
-            if len(batch) < 2:  # Very simple check for small batch
-                break
 
         # Actions are listed oldest-first; only fetch details for the most recent `limit`
         # entries, since action_info is one request per id.
@@ -108,6 +108,8 @@ class HRDClient:
             try:
                 info = self.api.action_info(action_id)
                 entries.append(self._parse_history_entry(action_id, info))
+            except HRDCommunicationError:
+                raise
             except HRDError:
                 continue
 
@@ -185,12 +187,10 @@ class HRDClient:
         last_name = None
         while True:
             batch = self.api.domain_host_list(last_name=last_name)
-            if not batch:
+            if not batch or batch[-1] == last_name:
                 break
             names.extend(batch)
             last_name = batch[-1]
-            if len(batch) < 2:
-                break
         return names
 
     def get_host(self, name: str) -> dict[str, Any]:
@@ -216,12 +216,10 @@ class HRDClient:
         last_id = None
         while True:
             batch = self.api.user_list(last_id=last_id)
-            if not batch:
+            if not batch or batch[-1] == last_id:
                 break
             ids.extend(batch)
             last_id = batch[-1]
-            if len(batch) < 2:
-                break
         return ids
 
     def renew_all_expiring(self, days: int = 30) -> dict[str, int]:

@@ -9,7 +9,7 @@ from hrd_py.models import Balance, Domain
 def test_balance_no_profiles_configured(runner):
     result = runner.invoke(cli, ["balance"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "No profiles configured" in result.output
 
 
@@ -57,7 +57,7 @@ def test_balance_profile_error_is_caught(runner, mocker):
 
     result = runner.invoke(cli, ["balance"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error processing profile default: boom" in result.output
 
 
@@ -80,7 +80,7 @@ def test_balance_profile_error_continues_to_next_profile(runner, mocker):
 
     result = runner.invoke(cli, ["balance"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error processing profile alpha: boom" in result.output
     assert "Profile: beta" in result.output
     assert "Current Balance: 7.0" in result.output
@@ -164,5 +164,5 @@ def test_domains_error_is_caught(runner, mocker):
 
     result = runner.invoke(cli, ["domains"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error processing profile default: kaboom" in result.output

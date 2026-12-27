@@ -6,6 +6,11 @@ class HRDCommunicationError(HRDError):
     """Exception raised for communication errors with HRD API"""
 
 
+class HRDUncertainResultError(HRDCommunicationError):
+    """Raised when a state-changing request (e.g. a paid renewal) was sent but its outcome is
+    unknown: HRD may or may not have carried it out, so it must not be blindly repeated"""
+
+
 class HRDAuthError(HRDError):
     """Exception raised for authentication errors"""
 

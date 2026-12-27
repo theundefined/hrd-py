@@ -147,10 +147,10 @@ def test_domain_info_not_found_in_any_profile(runner, mocker):
 
     result = runner.invoke(cli, ["domain-info", "missing.com"])
 
-    assert result.exit_code == 0
-    # last_error is always set here (every profile raised), so we always hit the
-    # "Error: <last_error>" branch, carrying the *last* profile's error message.
-    assert "Error: no such domain (user2)" in result.output
+    assert result.exit_code == 1
+    # Every profile raised, so each profile's own error is reported.
+    assert "profile alpha: no such domain (user1)" in result.output
+    assert "profile beta: no such domain (user2)" in result.output
     assert "not found in any configured profile" not in result.output
 
 
@@ -230,6 +230,7 @@ def test_owner_info_not_found_in_any_profile(runner, mocker):
 
     result = runner.invoke(cli, ["owner-info", "999"])
 
-    assert result.exit_code == 0
-    assert "Error: no such owner (user2)" in result.output
+    assert result.exit_code == 1
+    assert "profile alpha: no such owner (user1)" in result.output
+    assert "profile beta: no such owner (user2)" in result.output
     assert "not found in any configured profile" not in result.output

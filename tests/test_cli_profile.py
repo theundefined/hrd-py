@@ -51,7 +51,7 @@ def test_profile_set_default_nonexistent(runner):
     cm.add_profile("one", "u1", "p1", "h1")
 
     result = runner.invoke(cli, ["profile", "set-default", "ghost"])
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error: Profile 'ghost' not found." in result.output
 
 
