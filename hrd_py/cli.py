@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 
 from .client import HRDClient
 from .config import ConfigManager
-from .exceptions import HRDError
+from .exceptions import HRDError, HRDIncompleteListError, HRDUncertainResultError
 
 # Suppress python-dotenv parsing warnings (e.g. when loading non-standard system/home .env files)
 logging.getLogger("dotenv").setLevel(logging.ERROR)
@@ -62,6 +62,47 @@ class CLIContext:
         return profiles
 
 
+def _fail(message):
+    click.echo(message)
+    sys.exit(1)
+
+
+def _fail_uncertain(error):
+    """Stop right away: trying another profile would only bury this under a "not found" error,
+    and inviting a retry could renew (and charge for) the same domain twice."""
+    click.echo(f"Error: {error}")
+    _fail("It may have been carried out - check 'hrd domain-info' and 'hrd history' before trying again.")
+
+
+def _warn_unknown_domains(domain_list):
+    """Point out domains whose expiry isn't known. Returns True if there were any."""
+    unknown = [d for d in domain_list if d.expiry_unknown]
+    if unknown:
+        names = ", ".join(f"{d.name} ({d.status})" for d in unknown)
+        click.echo(f"Warning: could not check the expiry of {len(unknown)} domain(s): {names}")
+    return bool(unknown)
+
+
+def _list_domains(client):
+    """Return (domains, complete), with a warning if only part of the list could be fetched."""
+    try:
+        return client.list_domains(), True
+    except HRDIncompleteListError as e:
+        click.echo(f"Warning: {e}")
+        return e.domains, False
+
+
+def _fail_search(errors, not_found_message):
+    """Report why no profile could handle the request, given [(profile name, error)]."""
+    if not errors:
+        _fail(not_found_message)
+    if len(errors) == 1:
+        _fail(f"Error: {errors[0][1]}")
+    for p_name, error in errors:
+        click.echo(f"Error processing profile {p_name or 'default'}: {error}")
+    sys.exit(1)
+
+
 @click.group()
 @click.option("--profile", help="Use a specific profile from config")
 @click.option("--debug", is_flag=True, help="Show full API requests and responses")
@@ -110,7 +151,7 @@ def profile_set_default(obj, name):
     if obj.config_manager.set_default(name):
         click.echo(f"Default profile set to '{name}'.")
     else:
-        click.echo(f"Error: Profile '{name}' not found.")
+        _fail(f"Error: Profile '{name}' not found.")
 
 
 @cli.command()
@@ -124,9 +165,9 @@ def balance(obj):
     """
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
+    failed = False
     for p_name in profiles_to_process:
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
         try:
@@ -138,6 +179,10 @@ def balance(obj):
             click.echo(f"Restricted Balance: {b.restricted_balance}")
         except HRDError as e:
             click.echo(f"Error processing profile {p_name or 'default'}: {e}")
+            failed = True
+
+    if failed:
+        sys.exit(1)
 
 
 @cli.command()
@@ -153,16 +198,17 @@ def domains(obj, all, days):
     """
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
+    failed = False
     for p_name in profiles_to_process:
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
         click.echo(f"\n--- Profile: {p_name or 'default'} ---")
         try:
             client = ctx_profile.get_client()
             client.login()
-            domain_list = client.list_domains()
+            domain_list, complete = _list_domains(client)
+            failed = failed or not complete
 
             shown = False
             for d in domain_list:
@@ -174,8 +220,13 @@ def domains(obj, all, days):
 
             if not shown:
                 click.echo("No domains found.")
+            failed = _warn_unknown_domains(domain_list) or failed
         except HRDError as e:
             click.echo(f"Error processing profile {p_name or 'default'}: {e}")
+            failed = True
+
+    if failed:
+        sys.exit(1)
 
 
 @cli.command(name="domain-info")
@@ -190,10 +241,9 @@ def domain_info(obj, domain):
     """
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
-    last_error: HRDError | None = None
+    errors = []
     for p_name in profiles_to_process:
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
         try:
@@ -201,7 +251,7 @@ def domain_info(obj, domain):
             client.login()
             d = client.get_domain_details(domain)
         except HRDError as e:
-            last_error = e
+            errors.append((p_name, e))
             continue
 
         click.echo(f"Domain:      {d.name}")
@@ -246,7 +296,7 @@ def domain_info(obj, domain):
             click.echo("  unknown")
         return
 
-    click.echo(f"Error: {last_error}" if last_error else f"Domain '{domain}' not found in any configured profile.")
+    _fail_search(errors, f"Domain '{domain}' not found in any configured profile.")
 
 
 @cli.command(name="owner-info")
@@ -261,18 +311,18 @@ def owner_info(obj, owner_id):
     """
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
-    last_error: HRDError | None = None
+    errors = []
     for p_name in profiles_to_process:
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
         try:
             client = ctx_profile.get_client()
             client.login()
             owner = client.get_owner(owner_id)
+            domain_list, complete = _list_domains(client)
         except HRDError as e:
-            last_error = e
+            errors.append((p_name, e))
             continue
 
         click.echo(f"ID:      {owner_id}")
@@ -291,14 +341,20 @@ def owner_info(obj, owner_id):
         if owner.mobile_phone:
             click.echo(f"Mobile:  {owner.mobile_phone}")
 
-        owned_domains = [d for d in client.list_domains() if d.owner_id == owner_id]
+        owned_domains = [d for d in domain_list if d.owner_id == owner_id]
         click.echo(f"\nDomains ({len(owned_domains)}):")
         for d in owned_domains:
             expiry_str = d.expiry_date.strftime("%Y-%m-%d") if d.expiry_date else "unknown"
             click.echo(f"  {d.name:30} | {expiry_str:10} | {d.status}")
+
+        unknown = [d.name for d in domain_list if d.status == "unknown"]
+        if unknown:
+            click.echo(f"Warning: could not check the owner of {len(unknown)} domain(s): {', '.join(unknown)}")
+        if unknown or not complete:
+            sys.exit(1)
         return
 
-    click.echo(f"Error: {last_error}" if last_error else f"Owner id {owner_id} not found in any configured profile.")
+    _fail_search(errors, f"Owner id {owner_id} not found in any configured profile.")
 
 
 @cli.command()
@@ -314,10 +370,10 @@ def history(obj, limit):
     """
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
     rows = []
+    failed = False
     for p_name in profiles_to_process:
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
         try:
@@ -327,10 +383,11 @@ def history(obj, limit):
                 rows.append((p_name or "default", entry))
         except HRDError as e:
             click.echo(f"Error processing profile {p_name or 'default'}: {e}")
+            failed = True
 
     if not rows:
         click.echo("No history found.")
-        return
+        sys.exit(1 if failed else 0)
 
     # entry.date (from models.HistoryEntry) and every other datetime in this codebase is
     # naive (the HRD API's dates carry no timezone info), so the sentinel below must stay
@@ -343,6 +400,9 @@ def history(obj, limit):
         target = entry.object_name or entry.object
         cost_str = f"{entry.amount:.2f}" if entry.amount is not None else "-"
         click.echo(f"{date_str:19} | {profile:12} | {entry.type:10} | {target:30} | {cost_str:>10} | {entry.status}")
+
+    if failed:
+        sys.exit(1)
 
 
 @cli.command()
@@ -358,26 +418,27 @@ def renew(obj, domain, period):
     """
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
     click.echo(f"Renewing domain {domain} for {period} year(s)...")
 
-    last_error: HRDError | None = None
+    errors = []
     for p_name in profiles_to_process:
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
         try:
             client = ctx_profile.get_client()
             client.login()
             action_id = client.renew_domain(domain, period)
+        except HRDUncertainResultError as e:
+            _fail_uncertain(e)
         except HRDError as e:
-            last_error = e
+            errors.append((p_name, e))
             continue
 
         click.echo(f"Success! Action ID: {action_id}")
         return
 
-    click.echo(f"Error: {last_error}" if last_error else f"Domain '{domain}' not found in any configured profile.")
+    _fail_search(errors, f"Domain '{domain}' not found in any configured profile.")
 
 
 @cli.command(name="nameservers")
@@ -393,23 +454,23 @@ def nameservers_cmd(obj, domain, nameservers):
     default to find which account the domain belongs to.
     """
     if len(nameservers) < 2:
-        click.echo("Error: at least 2 nameservers are required.")
-        return
+        _fail("Error: at least 2 nameservers are required.")
 
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
-    last_error: HRDError | None = None
+    errors = []
     for p_name in profiles_to_process:
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
         try:
             client = ctx_profile.get_client()
             client.login()
             action_id = client.update_nameservers(domain, list(nameservers))
+        except HRDUncertainResultError as e:
+            _fail_uncertain(e)
         except HRDError as e:
-            last_error = e
+            errors.append((p_name, e))
             continue
 
         click.echo(f"Nameservers for {domain} updated to: {', '.join(nameservers)}")
@@ -417,7 +478,7 @@ def nameservers_cmd(obj, domain, nameservers):
             click.echo(f"Action ID: {action_id}")
         return
 
-    click.echo(f"Error: {last_error}" if last_error else f"Domain '{domain}' not found in any configured profile.")
+    _fail_search(errors, f"Domain '{domain}' not found in any configured profile.")
 
 
 @cli.group()
@@ -434,9 +495,9 @@ def host_list(obj):
     """
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
+    failed = False
     for p_name in profiles_to_process:
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
         click.echo(f"\n--- Profile: {p_name or 'default'} ---")
@@ -450,6 +511,10 @@ def host_list(obj):
                 click.echo(h)
         except HRDError as e:
             click.echo(f"Error processing profile {p_name or 'default'}: {e}")
+            failed = True
+
+    if failed:
+        sys.exit(1)
 
 
 @host.command(name="info")
@@ -462,10 +527,9 @@ def host_info(obj, name):
     """
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
-    last_error: HRDError | None = None
+    errors = []
     for p_name in profiles_to_process:
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
         try:
@@ -473,14 +537,14 @@ def host_info(obj, name):
             client.login()
             info = client.get_host(name)
         except HRDError as e:
-            last_error = e
+            errors.append((p_name, e))
             continue
 
         click.echo(f"Name: {info.get('name', name)}")
         click.echo(f"IPs:  {', '.join(info.get('ips', [])) or 'none'}")
         return
 
-    click.echo(f"Error: {last_error}" if last_error else f"Host '{name}' not found in any configured profile.")
+    _fail_search(errors, f"Host '{name}' not found in any configured profile.")
 
 
 @host.command(name="create")
@@ -495,23 +559,23 @@ def host_create(obj, name, ipv4, ipv6):
     parent domain belongs to.
     """
     if not ipv4 and not ipv6:
-        click.echo("Error: provide at least one --ipv4 or --ipv6 address.")
-        return
+        _fail("Error: provide at least one --ipv4 or --ipv6 address.")
 
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
-    last_error: HRDError | None = None
+    errors = []
     for p_name in profiles_to_process:
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
         try:
             client = ctx_profile.get_client()
             client.login()
             action_id = client.create_host(name, list(ipv4), list(ipv6))
+        except HRDUncertainResultError as e:
+            _fail_uncertain(e)
         except HRDError as e:
-            last_error = e
+            errors.append((p_name, e))
             continue
 
         click.echo(f"Host {name} created.")
@@ -519,7 +583,7 @@ def host_create(obj, name, ipv4, ipv6):
             click.echo(f"Action ID: {action_id}")
         return
 
-    click.echo(f"Error: {last_error}" if last_error else "Could not create host in any configured profile.")
+    _fail_search(errors, "Could not create host in any configured profile.")
 
 
 @host.command(name="update")
@@ -533,23 +597,23 @@ def host_update(obj, name, ipv4, ipv6):
     Searches every configured profile by default.
     """
     if not ipv4 and not ipv6:
-        click.echo("Error: provide at least one --ipv4 or --ipv6 address.")
-        return
+        _fail("Error: provide at least one --ipv4 or --ipv6 address.")
 
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
-    last_error: HRDError | None = None
+    errors = []
     for p_name in profiles_to_process:
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
         try:
             client = ctx_profile.get_client()
             client.login()
             action_id = client.update_host(name, list(ipv4), list(ipv6))
+        except HRDUncertainResultError as e:
+            _fail_uncertain(e)
         except HRDError as e:
-            last_error = e
+            errors.append((p_name, e))
             continue
 
         click.echo(f"Host {name} updated.")
@@ -557,7 +621,7 @@ def host_update(obj, name, ipv4, ipv6):
             click.echo(f"Action ID: {action_id}")
         return
 
-    click.echo(f"Error: {last_error}" if last_error else f"Host '{name}' not found in any configured profile.")
+    _fail_search(errors, f"Host '{name}' not found in any configured profile.")
 
 
 @host.command(name="delete")
@@ -570,18 +634,19 @@ def host_delete(obj, name):
     """
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
-    last_error: HRDError | None = None
+    errors = []
     for p_name in profiles_to_process:
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
         try:
             client = ctx_profile.get_client()
             client.login()
             action_id = client.delete_host(name)
+        except HRDUncertainResultError as e:
+            _fail_uncertain(e)
         except HRDError as e:
-            last_error = e
+            errors.append((p_name, e))
             continue
 
         click.echo(f"Host {name} deleted.")
@@ -589,7 +654,7 @@ def host_delete(obj, name):
             click.echo(f"Action ID: {action_id}")
         return
 
-    click.echo(f"Error: {last_error}" if last_error else f"Host '{name}' not found in any configured profile.")
+    _fail_search(errors, f"Host '{name}' not found in any configured profile.")
 
 
 @cli.command()
@@ -607,9 +672,9 @@ def notifications(obj, limit, ack):
     """
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
+    failed = False
     for p_name in profiles_to_process:
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
         click.echo(f"\n--- Profile: {p_name or 'default'} ---")
@@ -636,6 +701,10 @@ def notifications(obj, limit, ack):
                 click.echo("No pending notifications.")
         except HRDError as e:
             click.echo(f"Error processing profile {p_name or 'default'}: {e}")
+            failed = True
+
+    if failed:
+        sys.exit(1)
 
 
 @cli.command(name="owner-list")
@@ -648,9 +717,9 @@ def owner_list(obj, details):
     """
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
+    failed = False
     for p_name in profiles_to_process:
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
         click.echo(f"\n--- Profile: {p_name or 'default'} ---")
@@ -669,10 +738,15 @@ def owner_list(obj, details):
                         click.echo(f"{oid:10} | {owner.name}")
                     except HRDError as e:
                         click.echo(f"{oid:10} | Error: {e}")
+                        failed = True
                 else:
                     click.echo(str(oid))
         except HRDError as e:
             click.echo(f"Error processing profile {p_name or 'default'}: {e}")
+            failed = True
+
+    if failed:
+        sys.exit(1)
 
 
 @cli.command()
@@ -689,9 +763,9 @@ def auto_renew(obj, days, dry_run, no_ask):
 
     profiles_to_process = obj.get_profiles_to_process()
     if not profiles_to_process:
-        click.echo("No profiles configured. Use 'hrd profile add' to set up credentials.")
-        return
+        _fail("No profiles configured. Use 'hrd profile add' to set up credentials.")
 
+    failed = False
     for p_name in profiles_to_process:
         # Create a fresh context per profile, unless the user pinned one explicitly
         ctx_profile = obj if obj.explicit_profile else CLIContext(p_name, debug=obj.debug)
@@ -701,7 +775,9 @@ def auto_renew(obj, days, dry_run, no_ask):
             client = ctx_profile.get_client()
             client.login()
             click.echo(f"Checking for domains expiring within {days} days...")
-            domains = client.list_domains()
+            domains, complete = _list_domains(client)
+            failed = failed or not complete
+            failed = _warn_unknown_domains(domains) or failed
             expiring = [d for d in domains if d.is_expiring_soon(days)]
 
             if not expiring:
@@ -721,10 +797,18 @@ def auto_renew(obj, days, dry_run, no_ask):
                     try:
                         action_id = client.renew_domain(d.name)
                         click.echo(f"  Success: {action_id}")
+                    except HRDUncertainResultError as e:
+                        click.echo(f"  Result unknown, check before trying again: {e}")
+                        failed = True
                     except HRDError as e:
                         click.echo(f"  Failed: {e}")
+                        failed = True
         except HRDError as e:
             click.echo(f"Error processing profile {p_name or 'default'}: {e}")
+            failed = True
+
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

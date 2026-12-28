@@ -42,7 +42,7 @@ HRD_HASH=your_api_hash
 ```bash
 hrd balance
 hrd domains --all
-hrd expiring --days 30
+hrd domains --days 30             # only domains expiring within 30 days
 hrd renew example.com
 hrd auto-renew --days 7           # asks before renewing each domain, across all profiles
 hrd auto-renew --days 7 --no-ask  # renew without confirmation prompts
@@ -59,8 +59,25 @@ hrd host update ns1.example.com --ipv4 1.2.3.5
 hrd host delete ns1.example.com
 hrd notifications                 # peek at the oldest pending account notification per profile
 hrd notifications --ack --limit 10  # drain and acknowledge up to 10 notifications
-hrd --debug balance               # print raw API requests/responses (password is masked)
+hrd --debug balance               # print raw API requests/responses (password and session token are masked)
 ```
+
+Every command exits with status 1 if anything failed, so failures are visible to cron and scripts.
+That includes domains whose expiry date is missing or could not be read, and an incomplete domain
+list: `auto-renew` renews the domains it is sure about and lists the others. If the connection breaks
+while listing domains or reading one before renewal, `hrd` logs in and tries once more; a renewal is
+never repeated.
+
+If the connection breaks after a renewal (or another change) was sent, HRD may have carried it out
+anyway. `hrd` then says that the result is unknown: check `hrd domain-info` and `hrd history` before
+running the command again, or the domain may be renewed twice. The library raises
+`HRDUncertainResultError` in that case.
+
+`HRDClient.renew_all_expiring()` returns `{domain: action ID}` with a negative value for a domain that
+was not renewed: `RENEWAL_FAILED` (-1), `RENEWAL_UNCERTAIN` (-2, check before trying again) or
+`RENEWAL_UNCHECKED` (-3, expiry date unknown); the constants are in `hrd_py.client`. If only part of the
+domain list could be fetched, `list_domains()` and `renew_all_expiring()` raise `HRDIncompleteListError`
+with that part in `domains` and the renewal results in `renewals`.
 
 ### Library
 ```python

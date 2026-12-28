@@ -26,11 +26,14 @@ class ConfigManager:
         dirname = os.path.dirname(self.path)
         if dirname:
             os.makedirs(dirname, exist_ok=True)
-        with open(self.path, "w") as f:
-            yaml.safe_dump(self.config, f)
 
-        # Set secure permissions (600)
-        os.chmod(self.path, stat.S_IRUSR | stat.S_IWUSR)
+        # The file holds credentials, so it must be private (600) before anything is written:
+        # the mode passed to os.open() covers a new file, the chmod a pre-existing one.
+        mode = stat.S_IRUSR | stat.S_IWUSR
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w") as f:
+            os.chmod(self.path, mode)
+            yaml.safe_dump(self.config, f)
 
     def get_profile(self, name: str | None = None) -> dict[str, str] | None:
         name = name or self.config.get("default_profile")

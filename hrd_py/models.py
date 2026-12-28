@@ -19,6 +19,11 @@ class Domain:
     create_date: datetime | None = None
     owner_id: int | None = None
 
+    @property
+    def expiry_unknown(self) -> bool:
+        """True if there is no telling whether the domain is about to expire."""
+        return self.status == "unknown" or self.expiry_date is None
+
     def is_expiring_soon(self, days: int = 30) -> bool:
         if not self.expiry_date:
             return False

@@ -1,47 +1,109 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from datetime import datetime
-from typing import Any
+from functools import partial
+from typing import Any, TypeVar
 
 from .api import HRDApi
-from .exceptions import HRDError
+from .exceptions import HRDCommunicationError, HRDError, HRDIncompleteListError, HRDUncertainResultError
 from .models import Balance, Domain, DomainDetails, HistoryEntry, Owner
+
+T = TypeVar("T", int, str)
+R = TypeVar("R")
+
+# After this many domains in a row fail because of the connection, stop asking for the others.
+MAX_CONSECUTIVE_FAILURES = 3
+
+# Special results of HRDClient.renew_all_expiring() (real action IDs are never negative).
+RENEWAL_FAILED = -1
+RENEWAL_UNCERTAIN = -2
+RENEWAL_UNCHECKED = -3
 
 
 class HRDClient:
     def __init__(self, api_login: str, api_pass: str, api_hash: str, **kwargs):
         self.api = HRDApi(api_login, api_pass, api_hash, **kwargs)
+        self._session_lost = False
 
     def login(self) -> str:
-        return self.api.login()
+        token = self.api.login()
+        self._session_lost = False
+        return token
+
+    def _read(self, request: Callable[[], R]) -> R:
+        """Run a read-only request; if the connection breaks, log in and try once more.
+        Never use it for requests that change anything: they must not be repeated."""
+        try:
+            return self._read_once(request)
+        except HRDCommunicationError:
+            return self._read_once(request)
+
+    def _read_once(self, request: Callable[[], R]) -> R:
+        if self._session_lost:
+            try:
+                self.login()
+            except HRDCommunicationError:
+                raise
+            except HRDError as e:
+                # Not an answer to the request itself, so don't let it look like one.
+                raise HRDCommunicationError(f"Could not log in again: {e}") from e
+        try:
+            return request()
+        except HRDCommunicationError:
+            self._session_lost = True
+            raise
+
+    @staticmethod
+    def _paginate(fetch: Callable[[T | None], list[T]]) -> Iterator[T]:
+        """Yield every item once. The page size is unspecified, so a short page doesn't mean
+        the end; a page that brings nothing new does (it's empty, or the pages repeat)."""
+        seen: set[T] = set()
+        cursor: T | None = None
+        while True:
+            batch = fetch(cursor)
+            new = [item for item in dict.fromkeys(batch) if item not in seen]
+            if not new:
+                return
+            seen.update(new)
+            yield from new
+            cursor = batch[-1]
 
     def get_balance(self) -> Balance:
         data = self.api.partner_get_balance()
         return Balance(balance=data["balance"], restricted_balance=data["restricted_balance"])
 
     def list_domains(self) -> list[Domain]:
-        domain_names = []
-        last_name = None
-        while True:
-            batch = self.api.domain_list(last_name=last_name)
-            if not batch:
-                break
-            domain_names.extend(batch)
-            last_name = batch[-1]
-            # HRD API doesn't seem to have a defined limit per page in PHP code,
-            # but usually it's limited. If we get the same last_name, we break to avoid infinite loop.
-            if len(batch) < 2:  # Very simple check for small batch
-                break
+        """List every domain with its details.
+
+        A domain whose details can't be read has status "unknown". If the list itself breaks
+        off, HRDIncompleteListError carries the domains found until then."""
+        names: list[str] = []
+        list_error: HRDError | None = None
+        try:
+            for name in self._paginate(lambda cursor: self._read(lambda: self.api.domain_list(last_name=cursor))):
+                names.append(name)
+        except HRDError as e:
+            if not names:
+                raise
+            list_error = e
 
         domains = []
-        for name in domain_names:
-            try:
-                info = self.api.domain_info(name)
-                domains.append(self._parse_domain_info(name, info))
-            except HRDError:
-                # If info fails for one domain, we might still want to continue
-                domains.append(Domain(name=name, status="unknown"))
+        failures = 0
+        for name in names:
+            domain = Domain(name=name, status="unknown")
+            if failures < MAX_CONSECUTIVE_FAILURES:
+                try:
+                    domain = self._parse_domain_info(name, self._read(partial(self.api.domain_info, name)))
+                    failures = 0
+                except HRDCommunicationError:
+                    failures += 1
+                except HRDError:
+                    failures = 0
+            domains.append(domain)
 
+        if list_error:
+            raise HRDIncompleteListError(f"Domain list is incomplete: {list_error}", domains) from list_error
         return domains
 
     def _parse_domain_info(self, name: str, info: dict[str, Any]) -> Domain:
@@ -75,7 +137,7 @@ class HRDClient:
         return None
 
     def renew_domain(self, domain_name: str, period: int = 1) -> int:
-        info = self.api.domain_info(domain_name)
+        info = self._read(partial(self.api.domain_info, domain_name))
         if not info.get("exDate"):
             raise HRDError(f"Cannot renew domain {domain_name}: expiry date unknown")
 
@@ -84,19 +146,14 @@ class HRDClient:
             raise HRDError(f"Cannot renew domain {domain_name}: unparseable expiry date '{info['exDate']}'")
 
         # API requires currentExpirationDate as a plain YYYY-MM-DD date (no time component)
-        return self.api.domain_renew(domain_name, expiry_date.strftime("%Y-%m-%d"), period)
+        try:
+            return self.api.domain_renew(domain_name, expiry_date.strftime("%Y-%m-%d"), period)
+        except HRDCommunicationError:
+            self._session_lost = True  # never repeat the renewal, only log in before the next request
+            raise
 
     def get_history(self, limit: int = 20) -> list[HistoryEntry]:
-        action_ids: list[int] = []
-        last_id = None
-        while True:
-            batch = self.api.action_list(last_id=last_id)
-            if not batch:
-                break
-            action_ids.extend(batch)
-            last_id = batch[-1]
-            if len(batch) < 2:  # Very simple check for small batch
-                break
+        action_ids = list(self._paginate(lambda cursor: self.api.action_list(last_id=cursor)))
 
         # Actions are listed oldest-first; only fetch details for the most recent `limit`
         # entries, since action_info is one request per id.
@@ -108,6 +165,8 @@ class HRDClient:
             try:
                 info = self.api.action_info(action_id)
                 entries.append(self._parse_history_entry(action_id, info))
+            except HRDCommunicationError:
+                raise
             except HRDError:
                 continue
 
@@ -181,17 +240,7 @@ class HRDClient:
         return self.api.domain_update(domain_name, nameservers)
 
     def list_hosts(self) -> list[str]:
-        names: list[str] = []
-        last_name = None
-        while True:
-            batch = self.api.domain_host_list(last_name=last_name)
-            if not batch:
-                break
-            names.extend(batch)
-            last_name = batch[-1]
-            if len(batch) < 2:
-                break
-        return names
+        return list(self._paginate(lambda cursor: self.api.domain_host_list(last_name=cursor)))
 
     def get_host(self, name: str) -> dict[str, Any]:
         return self.api.domain_host_info(name)
@@ -212,26 +261,35 @@ class HRDClient:
         self.api.poll_ack(notification_id)
 
     def list_owner_ids(self) -> list[int]:
-        ids: list[int] = []
-        last_id = None
-        while True:
-            batch = self.api.user_list(last_id=last_id)
-            if not batch:
-                break
-            ids.extend(batch)
-            last_id = batch[-1]
-            if len(batch) < 2:
-                break
-        return ids
+        return list(self._paginate(lambda cursor: self.api.user_list(last_id=cursor)))
 
     def renew_all_expiring(self, days: int = 30) -> dict[str, int]:
-        domains = self.list_domains()
+        """Renew every domain expiring within `days` days and return {name: action ID}.
+
+        Domains that were not (or may not have been) renewed get a negative value instead:
+        RENEWAL_FAILED, RENEWAL_UNCERTAIN (sent, but the result is unknown: check before trying
+        again) or RENEWAL_UNCHECKED (the expiry date could not be read). If the domain list was
+        incomplete, HRDIncompleteListError is raised at the end, with these results in `renewals`.
+        """
+        list_error: HRDIncompleteListError | None = None
+        try:
+            domains = self.list_domains()
+        except HRDIncompleteListError as e:
+            list_error = e
+            domains = e.domains
+
         results = {}
         for domain in domains:
-            if domain.is_expiring_soon(days):
+            if domain.expiry_unknown:
+                results[domain.name] = RENEWAL_UNCHECKED
+            elif domain.is_expiring_soon(days):
                 try:
-                    action_id = self.renew_domain(domain.name)
-                    results[domain.name] = action_id
+                    results[domain.name] = self.renew_domain(domain.name)
+                except HRDUncertainResultError:
+                    results[domain.name] = RENEWAL_UNCERTAIN
                 except HRDError:
-                    results[domain.name] = -1  # or error message
+                    results[domain.name] = RENEWAL_FAILED
+
+        if list_error:
+            raise HRDIncompleteListError(str(list_error), domains, results) from list_error
         return results

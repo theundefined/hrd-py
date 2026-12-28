@@ -8,15 +8,25 @@ import struct
 import xml.etree.ElementTree as ET
 from typing import Any
 
-from .exceptions import HRDAPIError, HRDAuthError, HRDCommunicationError
+from .exceptions import HRDAPIError, HRDAuthError, HRDCommunicationError, HRDUncertainResultError
 
-_PASS_TAG_RE = re.compile(r"(<pass>).*?(</pass>)", re.DOTALL)
+_SECRET_TAG_RE = re.compile(r"<(pass|token)>.*?</\1>", re.DOTALL)
+
+# Requests that change something (and may cost money) on HRD's side. If the connection breaks
+# after one of these was sent, the caller can't tell whether it was carried out.
+_MUTATING_REQUESTS = {
+    ("domain", "renew"),
+    ("domain", "update"),
+    ("domain", "hostCreate"),
+    ("domain", "hostUpdate"),
+    ("domain", "hostDelete"),
+}
 
 
 def _redact_pass(xml_str: str) -> str:
-    """Mask the content of <pass>...</pass> for debug printing (the login password);
+    """Mask the login password (<pass>) and session token (<token>) for debug printing;
     never applied to the XML that's actually signed/sent, only to what's printed."""
-    return _PASS_TAG_RE.sub(lambda m: f"{m.group(1)}{'*' * 8}{m.group(2)}", xml_str)
+    return _SECRET_TAG_RE.sub(lambda m: f"<{m.group(1)}>{'*' * 8}</{m.group(1)}>", xml_str)
 
 
 class HRDApi:
@@ -60,6 +70,7 @@ class HRDApi:
             # OSError covers socket.create_connection failures (e.g. socket.gaierror,
             # ConnectionRefusedError, timeout); ssl.SSLError covers wrap_socket/handshake
             # failures (it's technically an OSError subclass, but listed explicitly for clarity).
+            self._disconnect()
             raise HRDCommunicationError(f"Failed to connect to {self.host}:{self.port}: {e}") from e
 
     def _disconnect(self):
@@ -93,20 +104,26 @@ class HRDApi:
             self._disconnect()
             raise HRDCommunicationError(f"Failed to send data: {e}") from e
 
-    def _read(self) -> str:
+    def _recv_up_to(self, length: int) -> bytes:
+        """Read `length` bytes, or fewer if the server closes the connection first
+        (a single recv() may legitimately return only part of the data)."""
         assert self._ssl_sock is not None
+        data = b""
+        while len(data) < length:
+            chunk = self._ssl_sock.recv(length - len(data))
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    def _read(self) -> str:
         try:
-            length_data = self._ssl_sock.recv(4)
+            length_data = self._recv_up_to(4)
             if len(length_data) < 4:
                 raise HRDCommunicationError("Failed to read response length")
 
             length = struct.unpack(">I", length_data)[0]
-            response_data = b""
-            while len(response_data) < length:
-                chunk = self._ssl_sock.recv(length - len(response_data))
-                if not chunk:
-                    break
-                response_data += chunk
+            response_data = self._recv_up_to(length)
 
             if len(response_data) != length:
                 raise HRDCommunicationError(f"Expected {length} bytes, got {len(response_data)}")
@@ -164,17 +181,15 @@ class HRDApi:
         if self.debug:
             print(f">>> REQUEST  {module}/{method}\n{_redact_pass(xml_str)}\n")
 
-        self._send(xml_str)
+        # Connect first: a failure here means that nothing was sent, unlike the errors below.
+        self._connect()
 
-        response_xml = self._read()
-
-        if self.debug:
-            print(f"<<< RESPONSE {module}/{method}\n{_redact_pass(response_xml)}\n")
-
-        # The PHP code removes the xmlns before parsing
-        response_xml = response_xml.replace('xmlns="http://api.hrd.pl/api/"', "")
-
-        resp_root = ET.fromstring(response_xml)
+        try:
+            resp_root = self._exchange(xml_str, module, method)
+        except HRDCommunicationError as e:
+            if (module, method) in _MUTATING_REQUESTS:
+                raise HRDUncertainResultError(f"{module}/{method} was sent, but its result is unknown: {e}") from e
+            raise
 
         # Check for error
         error_msg = resp_root.find("message")
@@ -186,6 +201,23 @@ class HRDApi:
             raise HRDAPIError("API returned error status")
 
         return resp_root
+
+    def _exchange(self, xml_str: str, module: str, method: str) -> ET.Element:
+        self._send(xml_str)
+
+        response_xml = self._read()
+
+        if self.debug:
+            print(f"<<< RESPONSE {module}/{method}\n{_redact_pass(response_xml)}\n")
+
+        # The PHP code removes the xmlns before parsing
+        response_xml = response_xml.replace('xmlns="http://api.hrd.pl/api/"', "")
+
+        try:
+            return ET.fromstring(response_xml)
+        except ET.ParseError as e:
+            self._disconnect()
+            raise HRDCommunicationError(f"Malformed XML response: {e}") from e
 
     def _dict_to_xml(self, parent, data: dict[str, Any]):
         for key, value in data.items():
@@ -281,7 +313,9 @@ class HRDApi:
         action_id = resp.find(".//domain/renew/actionId")
         if action_id is not None and action_id.text is not None:
             return int(action_id.text)
-        raise HRDAPIError(f"Renewal failed for domain {domain_name}")
+        # actionId is mandatory in a successful response (see apiResponse.xsd) and API errors
+        # were already raised by _execute(), so this tells us nothing about the outcome.
+        raise HRDUncertainResultError(f"No action ID in the renewal response for {domain_name}")
 
     def action_list(self, last_id: int | None = None) -> list[int]:
         params = {}

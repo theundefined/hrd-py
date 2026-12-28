@@ -105,7 +105,7 @@ def test_notifications_profile_error_is_caught(runner, mocker):
 
     result = runner.invoke(cli, ["notifications"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Error processing profile default: boom" in result.output
 
 
@@ -145,7 +145,7 @@ def test_owner_list_with_details_shows_name_and_inline_error(runner, mocker):
 
     result = runner.invoke(cli, ["owner-list", "--details"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Alice" in result.output
     assert "200" in result.output
     assert "Error: boom" in result.output
@@ -277,7 +277,7 @@ def test_auto_renew_failure_continues_to_next_domain(runner, mocker):
 
     result = runner.invoke(cli, ["auto-renew", "--no-ask"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Failed: registry down" in result.output
     assert "Success: action-ok" in result.output
     assert mock_client.renew_domain.call_count == 2
