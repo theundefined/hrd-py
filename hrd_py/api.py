@@ -34,8 +34,9 @@ def _redact_pass(xml_str: str) -> str:
 def _to_ascii(name: str) -> str:
     """Return a non-ASCII domain or host name in punycode, as the API expects it.
 
-    Uses the same non-transitional UTS 46 rules as the official PHP client ("ß" stays a letter of
-    its own, it does not become "ss"). ASCII names are returned unchanged.
+    Uses non-transitional UTS 46 mapping like the official PHP client ("ß" stays a letter of its
+    own, it does not become "ss"), but validates more strictly: e.g. "_" in a non-ASCII name is
+    rejected. ASCII names are returned unchanged.
     """
     if name.isascii():
         return name
