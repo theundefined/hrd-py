@@ -8,7 +8,9 @@ import struct
 import xml.etree.ElementTree as ET
 from typing import Any
 
-from .exceptions import HRDAPIError, HRDAuthError, HRDCommunicationError, HRDUncertainResultError
+import idna
+
+from .exceptions import HRDAPIError, HRDAuthError, HRDCommunicationError, HRDError, HRDUncertainResultError
 
 _SECRET_TAG_RE = re.compile(r"<(pass|token)>.*?</\1>", re.DOTALL)
 
@@ -27,6 +29,21 @@ def _redact_pass(xml_str: str) -> str:
     """Mask the login password (<pass>) and session token (<token>) for debug printing;
     never applied to the XML that's actually signed/sent, only to what's printed."""
     return _SECRET_TAG_RE.sub(lambda m: f"<{m.group(1)}>{'*' * 8}</{m.group(1)}>", xml_str)
+
+
+def _to_ascii(name: str) -> str:
+    """Return a non-ASCII domain or host name in punycode, as the API expects it.
+
+    Uses non-transitional UTS 46 mapping like the official PHP client ("ß" stays a letter of its
+    own, it does not become "ss"), but validates more strictly: e.g. "_" in a non-ASCII name is
+    rejected. ASCII names are returned unchanged.
+    """
+    if name.isascii():
+        return name
+    try:
+        return idna.encode(name, uts46=True, transitional=False).decode("ascii")
+    except idna.IDNAError as e:
+        raise HRDError(f"Invalid domain name '{name}': {e}") from e
 
 
 class HRDApi:
@@ -263,14 +280,14 @@ class HRDApi:
     def domain_list(self, last_name: str | None = None) -> list[str]:
         params = {}
         if last_name:
-            params["lastName"] = last_name
+            params["lastName"] = _to_ascii(last_name)
 
         resp = self._request("domain", "list", params)
         names = resp.findall(".//domain/list/name")
         return [n.text for n in names if n.text is not None]
 
     def domain_info(self, domain_name: str) -> dict[str, Any]:
-        params = {"name": domain_name}
+        params = {"name": _to_ascii(domain_name)}
         resp = self._request("domain", "info", params)
         info_elem = resp.find(".//domain/info")
 
@@ -308,7 +325,7 @@ class HRDApi:
         return {"name": name_el.text if name_el is not None else None, "ips": ips}
 
     def domain_renew(self, domain_name: str, current_expiry_date: str, period: int = 1) -> int:
-        params = {"name": domain_name, "currentExpirationDate": current_expiry_date, "period": period}
+        params = {"name": _to_ascii(domain_name), "currentExpirationDate": current_expiry_date, "period": period}
         resp = self._request("domain", "renew", params)
         action_id = resp.find(".//domain/renew/actionId")
         if action_id is not None and action_id.text is not None:
@@ -362,12 +379,12 @@ class HRDApi:
         # nsOrGroupType (simple form): <name/><ns><ns><ns><name/></ns>...</ns></ns>
         # The API requires between 2 and 16 nameservers here.
         def build(target: ET.Element) -> None:
-            ET.SubElement(target, "name").text = domain_name
+            ET.SubElement(target, "name").text = _to_ascii(domain_name)
             ns_choice = ET.SubElement(target, "ns")
             ns_list = ET.SubElement(ns_choice, "ns")
             for server in nameservers:
                 ns_item = ET.SubElement(ns_list, "ns")
-                ET.SubElement(ns_item, "name").text = server
+                ET.SubElement(ns_item, "name").text = _to_ascii(server)
 
         resp = self._request_custom("domain", "update", build)
         action_id = resp.find(".//domain/update/actionId")
@@ -377,7 +394,7 @@ class HRDApi:
 
     def _domain_host_action(self, method: str, name: str, ipv4: list[str] | None, ipv6: list[str] | None) -> int | None:
         def build(target: ET.Element) -> None:
-            ET.SubElement(target, "name").text = name
+            ET.SubElement(target, "name").text = _to_ascii(name)
             for ip in ipv4 or []:
                 ET.SubElement(target, "ipv4").text = ip
             for ip in ipv6 or []:
@@ -396,7 +413,7 @@ class HRDApi:
         return self._domain_host_action("hostUpdate", name, ipv4, ipv6)
 
     def domain_host_delete(self, name: str) -> int | None:
-        params = {"name": name}
+        params = {"name": _to_ascii(name)}
         resp = self._request("domain", "hostDelete", params)
         action_id = resp.find(".//domain/hostDelete/actionId")
         if action_id is not None and action_id.text is not None:
@@ -404,7 +421,7 @@ class HRDApi:
         return None
 
     def domain_host_info(self, name: str) -> dict[str, Any]:
-        params = {"name": name}
+        params = {"name": _to_ascii(name)}
         resp = self._request("domain", "hostInfo", params)
         info_elem = resp.find(".//domain/hostInfo")
         if info_elem is None:
@@ -421,7 +438,7 @@ class HRDApi:
     def domain_host_list(self, last_name: str | None = None) -> list[str]:
         params: dict[str, Any] = {}
         if last_name:
-            params["lastName"] = last_name
+            params["lastName"] = _to_ascii(last_name)
         resp = self._request("domain", "hostList", params)
         names = resp.findall(".//domain/hostList/name")
         return [n.text for n in names if n.text is not None]

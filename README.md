@@ -15,6 +15,9 @@ A Python library and CLI for the HRD.pl API.
 - Manage glue host records (create, update, delete, list, info).
 - Read pending account notifications (poll queue).
 
+Domain and host names with non-ASCII characters (e.g. `żółw.pl`) can be typed as they are; they are
+sent to HRD as punycode.
+
 ## Installation
 ```bash
 pip install .
